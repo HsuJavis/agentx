@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 
+	"github.com/javis/agentx/internal/bootstrap"
 	"github.com/javis/agentx/internal/ui"
 	"github.com/spf13/cobra"
 )
@@ -17,23 +19,21 @@ func init() {
 }
 
 func runChat(cmd *cobra.Command, args []string) error {
-	theme := ui.ThemeForConfig(appConfig.Theme)
-	renderer := ui.NewMarkdownRenderer(appConfig.Theme == "light")
+	app, err := bootstrap.Run(context.Background(), &appConfig)
+	if err != nil {
+		return fmt.Errorf("bootstrap: %w", err)
+	}
 
+	theme := ui.ThemeForConfig(appConfig.Theme)
 	fmt.Println("AgentX interactive mode — type /help for commands, Ctrl+D to exit.")
 	fmt.Println()
 
 	repl := ui.NewREPL(ui.REPLConfig{
 		Prompt: "agentx> ",
 		OnInput: func(input string) error {
-			// TODO: wire to orchestrator once available
-			spin := ui.NewSpinner()
-			spin.Start("Thinking...")
-
-			// Placeholder: echo back until orchestrator is integrated
-			spin.Stop()
-			rendered := renderer.RenderMarkdown(fmt.Sprintf("**Echo:** %s", input))
-			fmt.Println(rendered)
+			sr := ui.NewStreamRenderer(theme, appConfig.Theme == "light")
+			events := app.Orchestrator.SubmitAsync(cmd.Context(), input)
+			sr.RenderStream(events)
 			return nil
 		},
 		Theme: theme,

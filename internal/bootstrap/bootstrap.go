@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 
+	"github.com/javis/agentx/internal/api/anthropic"
 	"github.com/javis/agentx/internal/config"
 	"github.com/javis/agentx/internal/orchestrator"
 	"github.com/javis/agentx/internal/permission"
 	"github.com/javis/agentx/internal/session"
 	"github.com/javis/agentx/internal/tool"
+	"github.com/javis/agentx/internal/tool/builtin"
 )
 
 // App holds all initialized components after a successful bootstrap.
@@ -23,21 +26,17 @@ type App struct {
 }
 
 // Run executes the full bootstrap sequence and returns a ready-to-use App.
-// The stages correspond to the 7-phase bootstrap graph:
-//  1. Config (provided by CLI)
-//  2. EnvGuard — verify API key
-//  3. Prefetch — parallel workspace + config discovery
-//  4. TrustGate — assert trust
-//  5. Setup — build tool registry, session
-//  6. DeferredInit — plugin/skill loading (placeholder)
-//  7. Build orchestrator and return App
 func Run(ctx context.Context, cfg *config.Config) (*App, error) {
-	// Phase: EnvGuard — ensure API key is present
-	if cfg.APIKey == "" {
-		return nil, errors.New("bootstrap: API key is required (set ANTHROPIC_API_KEY or config api_key)")
+	// Phase: EnvGuard — resolve API key
+	apiKey := cfg.APIKey
+	if apiKey == "" {
+		apiKey = os.Getenv("ANTHROPIC_API_KEY")
+	}
+	if apiKey == "" {
+		return nil, errors.New("API key is required (set ANTHROPIC_API_KEY, --api-key, or config api_key)")
 	}
 
-	// Phase: Prefetch — parallel workspace discovery
+	// Phase: Prefetch
 	prefetch := RunPrefetch(ctx)
 	if prefetch.Err != nil {
 		return nil, fmt.Errorf("bootstrap prefetch: %w", prefetch.Err)
@@ -47,24 +46,43 @@ func Run(ctx context.Context, cfg *config.Config) (*App, error) {
 	gate := NewTrustGate()
 	gate.AssertTrust()
 
-	// Phase: Setup — build tool registry and session
-	// Register builtin tools (empty for now; tools are added by the CLI layer)
-	registry := tool.NewRegistry(nil)
+	// Phase: Setup — build tool registry with all builtin tools
+	workDir, _ := os.Getwd()
+	tools := tool.NewRegistry([]tool.Tool{
+		&builtin.BashTool{WorkDir: workDir},
+		&builtin.ReadTool{},
+		&builtin.WriteTool{},
+		&builtin.EditTool{},
+		&builtin.GlobTool{},
+		&builtin.GrepTool{},
+	})
+
 	sess := session.New("default")
 
-	// Phase: DeferredInit — future plugin/skill loading
-	// No-op for now; will be wired when the extensibility layer is ready.
+	// Phase: DeferredInit — plugin/skill loading (placeholder)
+
+	// Phase: Build API client
+	client, err := anthropic.NewClient(apiKey)
+	if err != nil {
+		return nil, fmt.Errorf("bootstrap api client: %w", err)
+	}
 
 	// Phase: Build orchestrator
+	model := cfg.Model
+	if model == "" {
+		model = "claude-sonnet-4-20250514"
+	}
+
 	perms := permission.New(nil, nil)
 	budget := orchestrator.NewBudgetEnforcer(0, 0, cfg.MaxTurns, 0)
 
 	orch := orchestrator.New(orchestrator.OrchestratorConfig{
-		APIClient:    nil, // Injected by the CLI layer before first Submit
-		Tools:        registry,
+		APIClient:    client,
+		Tools:        tools,
 		Permissions:  perms,
 		Session:      sess,
-		SystemPrompt: "",
+		SystemPrompt: "You are AgentX, an AI coding assistant. You have access to tools for reading, writing, editing files, running bash commands, and searching with glob/grep. Use tools when needed to help the user.",
+		Model:        model,
 		Budget:       budget,
 	})
 
@@ -74,6 +92,6 @@ func Run(ctx context.Context, cfg *config.Config) (*App, error) {
 		Orchestrator: orch,
 		Workspace:    prefetch.Workspace,
 		TrustGate:    gate,
-		Tools:        registry,
+		Tools:        tools,
 	}, nil
 }

@@ -12,11 +12,12 @@ import (
 )
 
 // RunTurnLoop executes the multi-turn conversation loop. Each iteration:
-// 1. Prepares messages and tool schemas
-// 2. Checks budget constraints
+// 1. Checks budget constraints
+// 2. Prepares filtered tools and messages
 // 3. Calls the LLM via streaming API
-// 4. Processes the response and executes any requested tools
-// 5. Loops back if the model requested tool use, otherwise returns
+// 4. Accumulates content blocks from the stream
+// 5. Executes any requested tools
+// 6. Loops back if tool_use, otherwise returns
 func (o *Orchestrator) RunTurnLoop(ctx context.Context) (*types.TurnResult, error) {
 	var turnCount int
 	var allDenials []types.PermissionDenial
@@ -52,7 +53,11 @@ func (o *Orchestrator) RunTurnLoop(ctx context.Context) (*types.TurnResult, erro
 			Stream:    true,
 		}
 
-		// Call LLM
+		if o.model != "" {
+			req.Model = o.model
+		}
+
+		// Call LLM streaming
 		stream, err := o.apiClient.Stream(ctx, req)
 		if err != nil {
 			return nil, fmt.Errorf("api stream: %w", err)
@@ -60,10 +65,17 @@ func (o *Orchestrator) RunTurnLoop(ctx context.Context) (*types.TurnResult, erro
 
 		o.emit(ctx, NewMessageStartEvent())
 
-		// Consume stream and accumulate content blocks
-		var contentBlocks []types.ContentBlock
+		// Accumulate content blocks from stream
+		type blockBuilder struct {
+			Type  string
+			Text  string
+			ID    string
+			Name  string
+			Input json.RawMessage
+		}
+		var blocks []blockBuilder
 		var stopReason types.StopReason
-		var turnUsage api.UsageSummary
+		var inputTokens, outputTokens int
 
 		for ev := range stream {
 			if ev.Err != nil {
@@ -71,14 +83,30 @@ func (o *Orchestrator) RunTurnLoop(ctx context.Context) (*types.TurnResult, erro
 			}
 
 			switch ev.Type {
-			case "content_block_delta":
-				if ev.Delta != nil && ev.Delta.Type == "text_delta" {
-					o.emit(ctx, NewMessageDeltaEvent(ev.Delta.Text))
+			case "message_start":
+				if ev.Message != nil && ev.Message.Usage.InputTokens > 0 {
+					inputTokens = ev.Message.Usage.InputTokens
 				}
 
 			case "content_block_start":
-				if ev.Delta != nil && ev.Delta.Type == "tool_use" {
-					o.emit(ctx, NewToolMatchEvent(ev.Delta.Name))
+				if ev.Delta != nil {
+					b := blockBuilder{Type: ev.Delta.Type, ID: ev.Delta.ID, Name: ev.Delta.Name}
+					blocks = append(blocks, b)
+					if ev.Delta.Type == "tool_use" {
+						o.emit(ctx, NewToolMatchEvent(ev.Delta.Name))
+					}
+				}
+
+			case "content_block_delta":
+				if ev.Delta != nil && len(blocks) > 0 {
+					idx := len(blocks) - 1
+					switch ev.Delta.Type {
+					case "text_delta":
+						blocks[idx].Text += ev.Delta.Text
+						o.emit(ctx, NewMessageDeltaEvent(ev.Delta.Text))
+					case "input_json_delta":
+						blocks[idx].Input = append(blocks[idx].Input, ev.Delta.Input...)
+					}
 				}
 
 			case "message_delta":
@@ -86,53 +114,30 @@ func (o *Orchestrator) RunTurnLoop(ctx context.Context) (*types.TurnResult, erro
 					stopReason = types.StopReason(ev.StopReason)
 				}
 				if ev.Usage != nil {
-					turnUsage = *ev.Usage
+					outputTokens = ev.Usage.OutputTokens
 				}
 
 			case "message_stop":
-				// Final event, response complete
-
-			case "message_start":
-				if ev.Message != nil {
-					if ev.Message.Usage.InputTokens > 0 {
-						turnUsage = ev.Message.Usage
-					}
-				}
+				// Stream complete
 			}
 		}
 
-		// Build content blocks from the full response via a non-streaming call
-		// to capture the complete blocks. In practice the stream has accumulated
-		// them; here we re-send synchronously for the complete message.
-		resp, err := o.apiClient.Send(ctx, &api.MessageRequest{
-			Messages:  apiMessages,
-			Tools:     schemas,
-			MaxTokens: 16384,
-			System:    o.systemPrompt,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("api send: %w", err)
-		}
-
-		stopReason = types.StopReason(resp.StopReason)
-		turnUsage = resp.Usage
-
-		for _, cb := range resp.Content {
-			contentBlocks = append(contentBlocks, types.ContentBlock{
-				Type:  cb.Type,
-				Text:  cb.Text,
-				ID:    cb.ID,
-				Name:  cb.Name,
-				Input: cb.Input,
-			})
-		}
-
-		// Update usage tracking
-		o.usage.Add(turnUsage.InputTokens, turnUsage.OutputTokens, 0)
+		// Update usage
+		o.usage.Add(inputTokens, outputTokens, 0)
 		o.session.AddUsage(types.UsageSummary{
-			InputTokens:  turnUsage.InputTokens,
-			OutputTokens: turnUsage.OutputTokens,
+			InputTokens:  inputTokens,
+			OutputTokens: outputTokens,
 		})
+
+		// Convert accumulated blocks to ContentBlocks
+		var contentBlocks []types.ContentBlock
+		for _, b := range blocks {
+			cb := types.ContentBlock{Type: b.Type, Text: b.Text, ID: b.ID, Name: b.Name}
+			if len(b.Input) > 0 {
+				cb.Input = b.Input
+			}
+			contentBlocks = append(contentBlocks, cb)
+		}
 
 		// Append assistant message to session
 		assistantMsg := types.AssistantMessage(contentBlocks...)
@@ -160,20 +165,17 @@ func (o *Orchestrator) RunTurnLoop(ctx context.Context) (*types.TurnResult, erro
 				continue
 			}
 
-			// Permission check at execution time
+			// Permission check
 			if o.permissions.Blocks(block.Name) {
 				denial := permission.NewDenial(block.Name, "tool blocked by permission policy")
 				o.audit.Record(denial)
 				allDenials = append(allDenials, denial)
 				o.emit(ctx, NewPermissionDenialEvent(denial))
-
 				toolResults = append(toolResults, types.NewToolResultBlock(
 					block.ID, "permission denied: "+denial.Reason, true,
 				))
 				continue
 			}
-
-			o.emit(ctx, NewToolMatchEvent(block.Name))
 
 			result, err := o.dispatcher.Dispatch(ctx, block.Name, block.Input)
 			if err != nil {

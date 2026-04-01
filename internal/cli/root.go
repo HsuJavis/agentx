@@ -39,6 +39,8 @@ var rootCmd = &cobra.Command{
 		}
 		if flagAPIKey != "" {
 			cfg.APIKey = flagAPIKey
+		} else if cfg.APIKey == "" {
+			cfg.APIKey = os.Getenv("ANTHROPIC_API_KEY")
 		}
 		if flagNoColor {
 			cfg.Theme = "none"
@@ -66,5 +68,9 @@ func Execute() error {
 		printVersion()
 		return nil
 	}
-	return rootCmd.Execute()
+	if err := rootCmd.Execute(); err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		return err
+	}
+	return nil
 }

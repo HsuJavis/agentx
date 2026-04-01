@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
+	"github.com/javis/agentx/internal/bootstrap"
 	"github.com/javis/agentx/internal/ui"
 	"github.com/spf13/cobra"
 )
@@ -20,17 +22,17 @@ func init() {
 
 func runOnce(cmd *cobra.Command, args []string) error {
 	prompt := strings.Join(args, " ")
-	renderer := ui.NewMarkdownRenderer(appConfig.Theme == "light")
 
-	spin := ui.NewSpinner()
-	spin.Start("Thinking...")
+	app, err := bootstrap.Run(context.Background(), &appConfig)
+	if err != nil {
+		return fmt.Errorf("bootstrap: %w", err)
+	}
 
-	// TODO: wire to orchestrator once available
-	// Placeholder response
-	_ = prompt
-	response := fmt.Sprintf("**Echo:** %s", prompt)
+	theme := ui.ThemeForConfig(appConfig.Theme)
+	sr := ui.NewStreamRenderer(theme, appConfig.Theme == "light")
 
-	spin.Stop()
-	fmt.Println(renderer.RenderMarkdown(response))
+	events := app.Orchestrator.SubmitAsync(cmd.Context(), prompt)
+	sr.RenderStream(events)
+
 	return nil
 }
