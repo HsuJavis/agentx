@@ -1,10 +1,10 @@
 package cli
 
 import (
-	"context"
+	"bufio"
 	"fmt"
-	"os/exec"
-	"runtime"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/javis/agentx/internal/auth"
@@ -14,12 +14,15 @@ import (
 func init() {
 	loginCmd := &cobra.Command{
 		Use:   "login",
-		Short: "Log in with your Anthropic subscription account",
-		Long: `Authenticate using your Anthropic subscription (Claude Pro/Team/Enterprise).
-This uses the OAuth device code flow — a browser window will open for you to authorize.
+		Short: "Log in with your Anthropic account",
+		Long: `Authenticate with AgentX using an API key or subscription token.
 
-After login, agentx will use your subscription instead of an API key.
-To switch back to API key mode, run 'agentx logout' and set ANTHROPIC_API_KEY.`,
+You can provide:
+  - An API key (sk-ant-api03-...)   for pay-per-use billing
+  - An OAuth token (sk-ant-oat01-...) for subscription access (Claude Pro/Team/Enterprise)
+
+The token is stored locally at ~/.config/agentx/oauth_token.json
+To remove it, run 'agentx logout'.`,
 		RunE: runLogin,
 	}
 
@@ -39,44 +42,66 @@ To switch back to API key mode, run 'agentx logout' and set ANTHROPIC_API_KEY.`,
 }
 
 func runLogin(cmd *cobra.Command, args []string) error {
-	cfg := auth.DefaultOAuthConfig()
-	ctx, cancel := context.WithTimeout(cmd.Context(), 5*time.Minute)
-	defer cancel()
-
-	fmt.Println("Initiating device authorization flow...")
+	fmt.Println("AgentX Login")
 	fmt.Println()
+	fmt.Println("Enter your Anthropic API key or OAuth token:")
+	fmt.Println("  - API key:     sk-ant-api03-...")
+	fmt.Println("  - OAuth token: sk-ant-oat01-...")
+	fmt.Println()
+	fmt.Print("Token: ")
 
-	dcr, err := auth.RequestDeviceCode(ctx, cfg)
-	if err != nil {
-		return fmt.Errorf("failed to start login: %w", err)
+	scanner := bufio.NewScanner(os.Stdin)
+	if !scanner.Scan() {
+		return fmt.Errorf("no input received")
+	}
+	token := strings.TrimSpace(scanner.Text())
+
+	if token == "" {
+		return fmt.Errorf("token cannot be empty")
 	}
 
-	fmt.Println("To authorize AgentX, open this URL in your browser:")
-	fmt.Println()
-	fmt.Printf("  %s\n", dcr.VerificationURI)
-	fmt.Println()
-	fmt.Printf("And enter this code: %s\n", dcr.UserCode)
-	fmt.Println()
-
-	// Try to open browser automatically
-	if err := openBrowser(dcr.VerificationURI); err == nil {
-		fmt.Println("(Browser opened automatically)")
+	// Detect token type and store accordingly
+	switch {
+	case strings.HasPrefix(token, "sk-ant-oat"):
+		// OAuth subscription token
+		oauthToken := &auth.Token{
+			AccessToken: token,
+			TokenType:   "bearer",
+			ExpiresAt:   time.Now().Add(365 * 24 * time.Hour), // long-lived
+		}
+		if err := auth.SaveToken(oauthToken); err != nil {
+			return fmt.Errorf("saving token: %w", err)
+		}
 		fmt.Println()
+		fmt.Println("Subscription token saved. AgentX will use your subscription.")
+
+	case strings.HasPrefix(token, "sk-ant-api"):
+		// API key — save as OAuth token for consistent storage
+		oauthToken := &auth.Token{
+			AccessToken: token,
+			TokenType:   "api_key",
+			ExpiresAt:   time.Now().Add(10 * 365 * 24 * time.Hour), // effectively never
+		}
+		if err := auth.SaveToken(oauthToken); err != nil {
+			return fmt.Errorf("saving token: %w", err)
+		}
+		fmt.Println()
+		fmt.Println("API key saved. AgentX will use this key for requests.")
+
+	default:
+		// Unknown format, save anyway
+		oauthToken := &auth.Token{
+			AccessToken: token,
+			TokenType:   "bearer",
+			ExpiresAt:   time.Now().Add(365 * 24 * time.Hour),
+		}
+		if err := auth.SaveToken(oauthToken); err != nil {
+			return fmt.Errorf("saving token: %w", err)
+		}
+		fmt.Println()
+		fmt.Println("Token saved.")
 	}
 
-	fmt.Println("Waiting for authorization...")
-
-	token, err := auth.PollForToken(ctx, cfg, dcr.DeviceCode, dcr.Interval)
-	if err != nil {
-		return fmt.Errorf("login failed: %w", err)
-	}
-
-	if err := auth.SaveToken(token); err != nil {
-		return fmt.Errorf("saving credentials: %w", err)
-	}
-
-	fmt.Println()
-	fmt.Println("Login successful! AgentX will now use your subscription.")
 	fmt.Println("Run 'agentx auth-status' to verify.")
 	return nil
 }
@@ -96,8 +121,8 @@ func runAuthStatus(cmd *cobra.Command, args []string) error {
 		fmt.Println("Authentication: not configured")
 		fmt.Println()
 		fmt.Println("Set up authentication with one of:")
-		fmt.Println("  agentx login                    # OAuth subscription login")
-		fmt.Println("  export ANTHROPIC_API_KEY=sk-...  # API key")
+		fmt.Println("  agentx login                    # interactive login")
+		fmt.Println("  export ANTHROPIC_API_KEY=sk-...  # API key env var")
 		fmt.Println("  agentx --api-key sk-... run ...  # API key via flag")
 		return nil
 	}
@@ -107,13 +132,10 @@ func runAuthStatus(cmd *cobra.Command, args []string) error {
 		fmt.Println("Authentication: OAuth subscription")
 		if creds.OAuthToken != nil {
 			if creds.OAuthToken.Expired() {
-				fmt.Println("Token status:   expired (will auto-refresh on next request)")
+				fmt.Println("Token status:   expired (run 'agentx login' to refresh)")
 			} else {
 				remaining := time.Until(creds.OAuthToken.ExpiresAt).Round(time.Minute)
 				fmt.Printf("Token status:   valid (expires in %v)\n", remaining)
-			}
-			if creds.OAuthToken.Scope != "" {
-				fmt.Printf("Scopes:         %s\n", creds.OAuthToken.Scope)
 			}
 		} else {
 			fmt.Println("Token source:   ANTHROPIC_AUTH_TOKEN env var")
@@ -127,23 +149,4 @@ func runAuthStatus(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
-}
-
-func openBrowser(url string) error {
-	var cmd string
-	var args []string
-	switch runtime.GOOS {
-	case "darwin":
-		cmd = "open"
-		args = []string{url}
-	case "linux":
-		cmd = "xdg-open"
-		args = []string{url}
-	case "windows":
-		cmd = "cmd"
-		args = []string{"/c", "start", url}
-	default:
-		return fmt.Errorf("unsupported platform")
-	}
-	return exec.Command(cmd, args...).Start()
 }
