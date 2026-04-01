@@ -67,11 +67,11 @@ func (o *Orchestrator) RunTurnLoop(ctx context.Context) (*types.TurnResult, erro
 
 		// Accumulate content blocks from stream
 		type blockBuilder struct {
-			Type  string
-			Text  string
-			ID    string
-			Name  string
-			Input json.RawMessage
+			Type     string
+			Text     string
+			ID       string
+			Name     string
+			InputBuf string // accumulates partial_json fragments
 		}
 		var blocks []blockBuilder
 		var stopReason types.StopReason
@@ -105,7 +105,7 @@ func (o *Orchestrator) RunTurnLoop(ctx context.Context) (*types.TurnResult, erro
 						blocks[idx].Text += ev.Delta.Text
 						o.emit(ctx, NewMessageDeltaEvent(ev.Delta.Text))
 					case "input_json_delta":
-						blocks[idx].Input = append(blocks[idx].Input, ev.Delta.Input...)
+						blocks[idx].InputBuf += ev.Delta.PartialJSON
 					}
 				}
 
@@ -133,8 +133,8 @@ func (o *Orchestrator) RunTurnLoop(ctx context.Context) (*types.TurnResult, erro
 		var contentBlocks []types.ContentBlock
 		for _, b := range blocks {
 			cb := types.ContentBlock{Type: b.Type, Text: b.Text, ID: b.ID, Name: b.Name}
-			if len(b.Input) > 0 {
-				cb.Input = b.Input
+			if b.InputBuf != "" {
+				cb.Input = json.RawMessage(b.InputBuf)
 			}
 			contentBlocks = append(contentBlocks, cb)
 		}

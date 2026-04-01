@@ -49,6 +49,9 @@ type ContentBlock struct {
 	Name  string          `json:"name,omitempty"`
 	Input json.RawMessage `json:"input,omitempty"`
 
+	// Streaming partial JSON for input_json_delta events
+	PartialJSON string `json:"partial_json,omitempty"`
+
 	// Tool result fields
 	ToolUseID string `json:"tool_use_id,omitempty"`
 	Content   string `json:"content,omitempty"`

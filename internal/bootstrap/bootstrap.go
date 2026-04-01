@@ -76,14 +76,13 @@ func Run(ctx context.Context, cfg *config.Config) (*App, error) {
 	sess := session.New("default")
 
 	// Phase: Build API client based on auth method
-	var clientOpts []anthropic.Option
-
-	switch creds.Method {
-	case auth.MethodOAuth:
-		clientOpts = append(clientOpts, anthropic.WithAuthToken(creds.AccessToken))
+	// OAuth tokens are sent as x-api-key (Anthropic uses the same header for both).
+	apiKey := creds.APIKey
+	if apiKey == "" && creds.AccessToken != "" {
+		apiKey = creds.AccessToken
 	}
 
-	client, err := anthropic.NewClient(creds.APIKey, clientOpts...)
+	client, err := anthropic.NewClient(apiKey)
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap api client: %w", err)
 	}
