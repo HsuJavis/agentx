@@ -71,6 +71,10 @@ func Run(ctx context.Context, cfg *config.Config) (*App, error) {
 		&builtin.EditTool{},
 		&builtin.GlobTool{},
 		&builtin.GrepTool{},
+		&builtin.WebFetchTool{},
+		&builtin.WebSearchTool{},
+		&builtin.NotebookEditTool{},
+		&builtin.AskUserTool{},
 	})
 
 	sess := session.New("default")
