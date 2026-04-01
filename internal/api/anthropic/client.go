@@ -17,15 +17,17 @@ import (
 )
 
 const (
-	defaultBaseURL      = "https://api.anthropic.com/v1"
-	anthropicVersion    = "2023-06-01"
-	messagesEndpoint    = "/messages"
+	defaultBaseURL   = "https://api.anthropic.com/v1"
+	anthropicVersion = "2023-06-01"
+	messagesEndpoint = "/messages"
 )
 
 // Client communicates with the Anthropic Messages API.
+// Supports both API key authentication and OAuth bearer token.
 type Client struct {
 	httpClient *http.Client
-	apiKey     string
+	apiKey     string // x-api-key header
+	authToken  string // Authorization: Bearer header (OAuth/subscription)
 	baseURL    string
 	backoff    *retry.Backoff
 }
@@ -33,25 +35,22 @@ type Client struct {
 // Option configures a Client.
 type Option func(*Client)
 
-// WithBaseURL sets the API base URL.
 func WithBaseURL(url string) Option {
-	return func(c *Client) {
-		c.baseURL = strings.TrimRight(url, "/")
-	}
+	return func(c *Client) { c.baseURL = strings.TrimRight(url, "/") }
 }
 
-// WithHTTPClient sets a custom http.Client.
 func WithHTTPClient(hc *http.Client) Option {
-	return func(c *Client) {
-		c.httpClient = hc
-	}
+	return func(c *Client) { c.httpClient = hc }
 }
 
-// WithBackoff sets a custom retry backoff configuration.
 func WithBackoff(b *retry.Backoff) Option {
-	return func(c *Client) {
-		c.backoff = b
-	}
+	return func(c *Client) { c.backoff = b }
+}
+
+// WithAuthToken sets a bearer token for OAuth/subscription authentication.
+// When set, both x-api-key and Authorization: Bearer headers are sent.
+func WithAuthToken(token string) Option {
+	return func(c *Client) { c.authToken = token }
 }
 
 // NewClient creates a new Anthropic API client.
@@ -59,9 +58,6 @@ func WithBackoff(b *retry.Backoff) Option {
 func NewClient(apiKey string, opts ...Option) (*Client, error) {
 	if apiKey == "" {
 		apiKey = os.Getenv("ANTHROPIC_API_KEY")
-	}
-	if apiKey == "" {
-		return nil, fmt.Errorf("anthropic: API key is required (set ANTHROPIC_API_KEY or pass it directly)")
 	}
 
 	c := &Client{
@@ -73,6 +69,12 @@ func NewClient(apiKey string, opts ...Option) (*Client, error) {
 	for _, opt := range opts {
 		opt(c)
 	}
+
+	// Must have at least one auth method
+	if c.apiKey == "" && c.authToken == "" {
+		return nil, fmt.Errorf("anthropic: API key or auth token is required")
+	}
+
 	return c, nil
 }
 
@@ -120,7 +122,6 @@ func (c *Client) Stream(ctx context.Context, req *api.MessageRequest) (<-chan ap
 	return ch, nil
 }
 
-// doWithRetry executes a request with retry logic.
 func (c *Client) doWithRetry(ctx context.Context, req *api.MessageRequest, handle func(*http.Response) error) error {
 	for attempt := 0; ; attempt++ {
 		httpResp, err := c.sendRequest(ctx, req)
@@ -154,7 +155,6 @@ func (c *Client) doWithRetry(ctx context.Context, req *api.MessageRequest, handl
 	}
 }
 
-// sendRequest builds and sends the HTTP request.
 func (c *Client) sendRequest(ctx context.Context, req *api.MessageRequest) (*http.Response, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -167,14 +167,22 @@ func (c *Client) sendRequest(ctx context.Context, req *api.MessageRequest) (*htt
 		return nil, fmt.Errorf("anthropic: creating request: %w", err)
 	}
 
-	httpReq.Header.Set("x-api-key", c.apiKey)
+	// API key auth
+	if c.apiKey != "" {
+		httpReq.Header.Set("x-api-key", c.apiKey)
+	}
+
+	// Bearer token auth (OAuth/subscription)
+	if c.authToken != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.authToken)
+	}
+
 	httpReq.Header.Set("anthropic-version", anthropicVersion)
 	httpReq.Header.Set("content-type", "application/json")
 
 	return c.httpClient.Do(httpReq)
 }
 
-// checkResponse checks the HTTP response for errors.
 func checkResponse(resp *http.Response) error {
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return nil
@@ -189,7 +197,6 @@ func checkResponse(resp *http.Response) error {
 		Retryable:  retryable,
 	}
 
-	// Try to parse structured error
 	var envelope struct {
 		Error struct {
 			Type    string `json:"type"`

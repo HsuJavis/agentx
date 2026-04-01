@@ -2,11 +2,11 @@ package bootstrap
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 
 	"github.com/javis/agentx/internal/api/anthropic"
+	"github.com/javis/agentx/internal/auth"
 	"github.com/javis/agentx/internal/config"
 	"github.com/javis/agentx/internal/orchestrator"
 	"github.com/javis/agentx/internal/permission"
@@ -23,17 +23,33 @@ type App struct {
 	Workspace    *WorkspaceContext
 	TrustGate    *TrustGate
 	Tools        *tool.ToolRegistry
+	Auth         *auth.Credentials
 }
 
 // Run executes the full bootstrap sequence and returns a ready-to-use App.
 func Run(ctx context.Context, cfg *config.Config) (*App, error) {
-	// Phase: EnvGuard — resolve API key
-	apiKey := cfg.APIKey
-	if apiKey == "" {
-		apiKey = os.Getenv("ANTHROPIC_API_KEY")
+	// Phase: Auth — resolve credentials (API key or OAuth token)
+	creds, err := auth.Resolve(cfg, cfg.APIKey)
+	if err != nil {
+		return nil, fmt.Errorf("authentication: %w", err)
 	}
-	if apiKey == "" {
-		return nil, errors.New("API key is required (set ANTHROPIC_API_KEY, --api-key, or config api_key)")
+
+	// If using OAuth with expired token, try auto-refresh
+	if creds.Method == auth.MethodOAuth && creds.OAuthToken != nil && creds.OAuthToken.Expired() {
+		if creds.OAuthToken.RefreshToken != "" {
+			oauthCfg := auth.DefaultOAuthConfig()
+			newToken, err := auth.RefreshAccessToken(ctx, oauthCfg, creds.OAuthToken.RefreshToken)
+			if err != nil {
+				return nil, fmt.Errorf("token refresh failed (run `agentx login` again): %w", err)
+			}
+			if err := auth.SaveToken(newToken); err != nil {
+				return nil, fmt.Errorf("saving refreshed token: %w", err)
+			}
+			creds.AccessToken = newToken.AccessToken
+			creds.OAuthToken = newToken
+		} else {
+			return nil, fmt.Errorf("OAuth token expired and no refresh token available — run `agentx login`")
+		}
 	}
 
 	// Phase: Prefetch
@@ -59,10 +75,15 @@ func Run(ctx context.Context, cfg *config.Config) (*App, error) {
 
 	sess := session.New("default")
 
-	// Phase: DeferredInit — plugin/skill loading (placeholder)
+	// Phase: Build API client based on auth method
+	var clientOpts []anthropic.Option
 
-	// Phase: Build API client
-	client, err := anthropic.NewClient(apiKey)
+	switch creds.Method {
+	case auth.MethodOAuth:
+		clientOpts = append(clientOpts, anthropic.WithAuthToken(creds.AccessToken))
+	}
+
+	client, err := anthropic.NewClient(creds.APIKey, clientOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap api client: %w", err)
 	}
@@ -93,5 +114,6 @@ func Run(ctx context.Context, cfg *config.Config) (*App, error) {
 		Workspace:    prefetch.Workspace,
 		TrustGate:    gate,
 		Tools:        tools,
+		Auth:         creds,
 	}, nil
 }
