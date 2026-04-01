@@ -1,0 +1,69 @@
+version: 2
+
+builds:
+  - main: ./cmd/agentx
+    binary: agentx
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -X main.version={{.Version}}
+      - -X main.commit={{.Commit}}
+      - -X main.date={{.Date}}
+
+archives:
+  - format: tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    format_overrides:
+      - goos: windows
+        format: zip
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^ci:"
+      - "^chore:"
+
+brews:
+  - repository:
+      owner: javis
+      name: homebrew-tap
+    homepage: https://github.com/javis/agentx
+    description: AI-powered coding agent
+    license: MIT
+    install: |
+      bin.install "agentx"
+
+scoops:
+  - repository:
+      owner: javis
+      name: scoop-bucket
+    homepage: https://github.com/javis/agentx
+    description: AI-powered coding agent
+    license: MIT
+
+nfpms:
+  - package_name: agentx
+    homepage: https://github.com/javis/agentx
+    description: AI-powered coding agent
+    license: MIT
+    maintainer: javis
+    formats:
+      - deb
+      - rpm
+      - apk
+    bindir: /usr/bin
